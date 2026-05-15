@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.complexcnn import ComplexCNNClassifier
+from src.complexcnn import ComplexCNNClassifier, ComplexCNNFeatureExtractor, ComplexConv
 
 
 IMAGE_SHAPE: Tuple[int, int] = (16, 16)
@@ -164,6 +164,29 @@ class L2SoftmaxHead(nn.Module):
         return F.linear(F.normalize(x), F.normalize(self.weight)) * self.scale
 
 
+class ComplexCNNL2SoftmaxClassifier(nn.Module):
+    def __init__(self, num_classes: int = 6, z_dim: int = 512, width: int = 64):
+        super().__init__()
+        self.feature_extractor = ComplexCNNFeatureExtractor(width=width)
+        raw_dim = self.feature_extractor.out_dim
+        if z_dim == raw_dim:
+            self.project = nn.Identity()
+        else:
+            self.project = nn.Sequential(
+                nn.Linear(raw_dim, z_dim),
+                nn.ReLU(inplace=True),
+            )
+        self.output = L2SoftmaxHead(z_dim, num_classes, scale=10.0)
+        self.feature_dim = z_dim
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(self.feature_extractor(x))
+
+    def forward(self, x: torch.Tensor, labels: torch.Tensor | None = None) -> torch.Tensor:
+        del labels
+        return self.output(self.features(x))
+
+
 class WisigCLFL2Softmax(nn.Module):
     def __init__(self, out_channels: int = 6, d2: int = 18, z_dim: int = 512):
         super().__init__()
@@ -243,6 +266,133 @@ class TimeIQCLFL2Softmax(nn.Module):
 
     def features(self, x: torch.Tensor) -> torch.Tensor:
         return self.main_module.features(x)
+
+
+class LatentTimeIQVarEncoder(nn.Module):
+    def __init__(self, z_var_dim: int = 128, base_channels: int = 8):
+        super().__init__()
+        self.encoder = TimeIQBaseCLF(out_dim=z_var_dim, base_channels=base_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder.features(x)
+
+
+class LatentComplexCNNVarEncoder(nn.Module):
+    def __init__(self, z_var_dim: int = 512, width: int = 64):
+        super().__init__()
+        self.feature_extractor = ComplexCNNFeatureExtractor(width=width)
+        raw_dim = self.feature_extractor.out_dim
+        if z_var_dim == raw_dim:
+            self.project = nn.Identity()
+        else:
+            self.project = nn.Sequential(
+                nn.Linear(raw_dim, z_var_dim),
+                nn.ReLU(inplace=True),
+            )
+        self.feature_dim = z_var_dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(self.feature_extractor(x))
+
+
+class FiLM1d(nn.Module):
+    def __init__(self, cond_dim: int, channels: int):
+        super().__init__()
+        self.affine = nn.Linear(cond_dim, channels * 2)
+        nn.init.zeros_(self.affine.weight)
+        nn.init.zeros_(self.affine.bias)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        gamma, beta = self.affine(cond).chunk(2, dim=1)
+        return x * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
+
+
+class ComplexFiLMResidualBlock(nn.Module):
+    def __init__(self, complex_channels: int, cond_dim: int):
+        super().__init__()
+        real_channels = complex_channels * 2
+        self.conv1 = ComplexConv(complex_channels, complex_channels, kernel_size=3, padding=1)
+        self.norm1 = nn.BatchNorm1d(real_channels)
+        self.film1 = FiLM1d(cond_dim, real_channels)
+        self.conv2 = ComplexConv(complex_channels, complex_channels, kernel_size=3, padding=1)
+        self.norm2 = nn.BatchNorm1d(real_channels)
+        self.film2 = FiLM1d(cond_dim, real_channels)
+        self.activation = nn.LeakyReLU(0.2, inplace=True)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x = self.activation(self.film1(self.norm1(self.conv1(x)), cond))
+        x = self.film2(self.norm2(self.conv2(x)), cond)
+        return self.activation(x + residual)
+
+
+class ComplexFiLMUpsampleBlock(nn.Module):
+    def __init__(self, in_complex_channels: int, out_complex_channels: int, cond_dim: int):
+        super().__init__()
+        self.proj = ComplexConv(in_complex_channels, out_complex_channels, kernel_size=3, padding=1)
+        self.norm = nn.BatchNorm1d(out_complex_channels * 2)
+        self.film = FiLM1d(cond_dim, out_complex_channels * 2)
+        self.residual = ComplexFiLMResidualBlock(out_complex_channels, cond_dim)
+        self.activation = nn.LeakyReLU(0.2, inplace=True)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(x, scale_factor=2, mode="linear", align_corners=True)
+        x = self.activation(self.film(self.norm(self.proj(x)), cond))
+        return self.residual(x, cond)
+
+
+class LatentSignalGenerator(nn.Module):
+    def __init__(self, z_id_dim: int = 512, z_var_dim: int = 128, hidden_channels: int = 128):
+        super().__init__()
+        complex_channels = max(hidden_channels // 2, 8)
+        c1 = complex_channels
+        c2 = max(complex_channels // 2, 8)
+        c3 = max(complex_channels // 4, 8)
+        c4 = max(complex_channels // 8, 8)
+        cond_in_dim = z_id_dim + z_var_dim
+        cond_dim = max(hidden_channels * 2, 128)
+        self.complex_channels = complex_channels
+        self.condition = nn.Sequential(
+            nn.Linear(cond_in_dim, cond_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Linear(cond_dim, cond_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.latent = nn.Sequential(
+            nn.Linear(cond_in_dim, complex_channels * 2 * 16),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.stem = ComplexFiLMResidualBlock(c1, cond_dim)
+        self.up1 = ComplexFiLMUpsampleBlock(c1, c1, cond_dim)
+        self.up2 = ComplexFiLMUpsampleBlock(c1, c2, cond_dim)
+        self.up3 = ComplexFiLMUpsampleBlock(c2, c3, cond_dim)
+        self.up4 = ComplexFiLMUpsampleBlock(c3, c4, cond_dim)
+        self.out = ComplexConv(c4, 1, kernel_size=3, padding=1)
+        self.direct_signal = nn.Linear(cond_in_dim, 2 * SIGNAL_LENGTH)
+
+    def forward(self, z_id: torch.Tensor, z_var: torch.Tensor) -> torch.Tensor:
+        z = torch.cat([z_id, z_var], dim=1)
+        cond = self.condition(z)
+        x = self.latent(z).view(z.shape[0], self.complex_channels * 2, 16)
+        x = self.stem(x, cond)
+        x = self.up1(x, cond)
+        x = self.up2(x, cond)
+        x = self.up3(x, cond)
+        x = self.up4(x, cond)
+        return self.out(x) + self.direct_signal(z).view(z.shape[0], 2, SIGNAL_LENGTH)
+
+
+class VarClassifier(nn.Module):
+    def __init__(self, z_var_dim: int = 128, num_classes: int = 6):
+        super().__init__()
+        self.classifier = nn.Sequential(
+            nn.Linear(z_var_dim, z_var_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(z_var_dim, num_classes),
+        )
+
+    def forward(self, z_var: torch.Tensor) -> torch.Tensor:
+        return self.classifier(z_var)
 
 
 class WisigSUNet(nn.Module):
@@ -416,9 +566,10 @@ def build_wisig_f_model(
 ) -> nn.Module:
     backbone = f_backbone or input_layout
     if backbone == "complexcnn":
-        if classifier != "softmax":
-            raise ValueError("ComplexCNN F backbone currently supports classifier='softmax' only")
-        return ComplexCNNClassifier(num_classes=num_classes, z_dim=z_dim)
+        if classifier == "l2softmax":
+            return ComplexCNNL2SoftmaxClassifier(num_classes=num_classes, z_dim=z_dim)
+        if classifier == "softmax":
+            return ComplexCNNClassifier(num_classes=num_classes, z_dim=z_dim)
     if backbone == "time_iq":
         if classifier == "l2softmax":
             return TimeIQCLFL2Softmax(out_channels=num_classes, base_channels=base_channels, z_dim=z_dim)
@@ -463,3 +614,34 @@ def build_wisig_dr_rff_models(
         else:
             raise ValueError(f"Unknown input_layout={input_layout!r}")
     return models
+
+
+def build_wisig_latent_qg_models(
+    *,
+    num_classes: int = 6,
+    z_dim: int = 512,
+    z_var_dim: int | None = None,
+    d2: int = 18,
+    base_channels: int = 8,
+    classifier: str = "l2softmax",
+    input_layout: str = "time_iq",
+    f_backbone: str | None = None,
+) -> Dict[str, nn.Module]:
+    if input_layout != "time_iq":
+        raise ValueError("Latent-QG currently supports input_layout='time_iq' only")
+    z_var_dim = z_dim if z_var_dim is None else z_var_dim
+    f_model = build_wisig_f_model(
+        num_classes=num_classes,
+        z_dim=z_dim,
+        d2=d2,
+        base_channels=base_channels,
+        classifier=classifier,
+        input_layout=input_layout,
+        f_backbone=f_backbone or "complexcnn",
+    )
+    return {
+        "F": f_model,
+        "Q": LatentComplexCNNVarEncoder(z_var_dim=z_var_dim),
+        "G": LatentSignalGenerator(z_id_dim=z_dim, z_var_dim=z_var_dim),
+        "C_var": VarClassifier(z_var_dim=z_var_dim, num_classes=num_classes),
+    }
